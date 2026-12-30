@@ -155,6 +155,37 @@ class TestFoodEntrySummary:
         assert summary["protein"] is None
 
 
+class TestFoodEntryTotals:
+    def test_adds_the_unrounded_values_then_rounds(self):
+        """Three foods of 0.4 g fat are 1 g in the app, 0 g when each is rounded first."""
+        items = [
+            _entry(nutritional_contents={
+                "energy": {"unit": "calories", "value": 10.4},
+                "fat": 0.4, "protein": 1.5,
+            })
+            for _ in range(3)
+        ]
+        totals = server._food_entry_totals(items)
+        assert totals["calories"] == 31
+        assert totals["fat"] == 1
+        assert totals["protein"] == 5  # 4.5 rounds up, as on a calculator
+        assert totals["carbohydrates"] == 0  # a missing nutrient adds nothing
+
+    def test_kilojoule_entries_are_added_as_kcal(self):
+        items = [
+            _entry(nutritional_contents={"energy": {"unit": "kilojoules", "value": 418.4}}),
+            _entry(nutritional_contents={"energy": {"unit": "calories", "value": 50.0}}),
+        ]
+        assert server._food_entry_totals(items)["calories"] == 150
+
+    def test_empty_day_is_all_zero(self):
+        totals = server._food_entry_totals([])
+        assert set(totals) == {
+            "calories", "carbohydrates", "fat", "protein", "fiber", "sodium", "sugar",
+        }
+        assert set(totals.values()) == {0}
+
+
 class TestGetFoodEntries:
     def test_requests_food_entries_for_the_date(self):
         client = _FakeClient([_entry()])
@@ -209,6 +240,9 @@ class TestGetFoodEntriesTool:
         assert result["count"] == 2
         assert result["entries"][0]["consumed_at"] == "15:45:00"
         assert result["entries"][1]["consumed_at"] is None
+        # 2 x 73.817 kcal: 148 added first, 147.6 from the rounded entries
+        assert result["totals"]["calories"] == 148
+        assert result["totals"]["carbohydrates"] == 35
 
     def test_defaults_to_today(self, monkeypatch):
         client = _FakeClient([])

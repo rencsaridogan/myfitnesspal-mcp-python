@@ -19,6 +19,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import subprocess
@@ -3471,9 +3472,28 @@ def _food_entry_summary(item: Dict[str, Any]) -> Dict[str, Any]:
     return summary
 
 
-def get_food_entries(client, target_date: date) -> List[Dict[str, Any]]:
+def _food_entry_totals(items: List[Dict[str, Any]]) -> Dict[str, int]:
+    """The day's sums over the unrounded entry values, as whole numbers. Pure.
+
+    The diary page rounds each food before adding; the app adds first, so the
+    two differ by a few kcal on a long diary. These follow the app. Energy is
+    always kcal, under the diary's own key `calories`.
     """
-    Fetch one day's food entries from the v2 diary, in the API's order.
+    sums = dict.fromkeys(("calories", *_ENTRY_NUTRIENTS), 0.0)
+    for item in items:
+        nutrition = item.get("nutritional_contents") or {}
+        energy = nutrition.get("energy") or {}
+        kcal = energy.get("value") or 0.0
+        sums["calories"] += kcal / _KJ_PER_KCAL if energy.get("unit") == "kilojoules" else kcal
+        for nutrient in _ENTRY_NUTRIENTS:
+            sums[nutrient] += nutrition.get(nutrient) or 0.0
+    return {name: math.floor(value + 0.5) for name, value in sums.items()}
+
+
+def _food_entry_items(client, target_date: date) -> List[Dict[str, Any]]:
+    """
+    Fetch one day's food entries from the v2 diary as the API sends them, in
+    its order, without the deleted ones.
 
     Raises:
         RuntimeError: If the request fails
@@ -3492,10 +3512,15 @@ def get_food_entries(client, target_date: date) -> List[Dict[str, Any]]:
             + (f" - {detail}" if detail else "")
         )
     return [
-        _food_entry_summary(item)
+        item
         for item in response.json().get("items") or []
         if item.get("type") == "food_entry" and not item.get("deleted")
     ]
+
+
+def get_food_entries(client, target_date: date) -> List[Dict[str, Any]]:
+    """One day's food entries, flattened, in the API's order."""
+    return [_food_entry_summary(item) for item in _food_entry_items(client, target_date)]
 
 
 def _food_entries_markdown(date_str: str, entries: List[Dict[str, Any]]) -> str:
@@ -3557,17 +3582,26 @@ async def mfp_get_food_entries(params: GetFoodEntriesInput) -> str:
             - response_format (str): 'markdown' or 'json'
 
     Returns:
-        str: Each entry's id, meal, name, amount, energy, macros and times
+        str: Each entry's id, meal, name, amount, energy, macros and times. The
+        JSON format also carries `totals`: the day's sums over the unrounded
+        values, as whole numbers (the figures the app shows; mfp_get_diary
+        rounds each food first and can differ by a few).
     """
     try:
         target_date = parse_date(params.date)
         client = get_mfp_client()
-        entries = await asyncio.to_thread(get_food_entries, client, target_date)
+        items = await asyncio.to_thread(_food_entry_items, client, target_date)
+        entries = [_food_entry_summary(item) for item in items]
 
         if params.response_format == ResponseFormat.MARKDOWN:
             return _food_entries_markdown(str(target_date), entries)
         return json.dumps(
-            {"date": str(target_date), "count": len(entries), "entries": entries},
+            {
+                "date": str(target_date),
+                "count": len(entries),
+                "totals": _food_entry_totals(items),
+                "entries": entries,
+            },
             indent=2,
         )
 
