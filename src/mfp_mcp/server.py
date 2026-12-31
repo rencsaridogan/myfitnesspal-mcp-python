@@ -118,6 +118,10 @@ def load_cookies() -> Optional[Dict[str, str]]:
         return None
 
 
+SESSION_COOKIE = "_mfp_session"
+SESSION_COOKIE_HOST = "www.myfitnesspal.com"
+
+
 def dict_to_cookiejar(cookies_dict: Dict[str, str], domain: str = ".myfitnesspal.com") -> CookieJar:
     """
     Convert a dictionary of cookies to a CookieJar that can be used by myfitnesspal.Client.
@@ -132,15 +136,19 @@ def dict_to_cookiejar(cookies_dict: Dict[str, str], domain: str = ".myfitnesspal
     jar = CookieJar()
     
     for name, value in cookies_dict.items():
+        # MyFitnessPal sets its session cookie for www alone. A stored copy on the parent domain
+        # is kept beside the fresh one and sent first: once it expires, every write is sent to
+        # the login page. On the same host the fresh one replaces it.
+        host = SESSION_COOKIE_HOST if name == SESSION_COOKIE else domain
         cookie = Cookie(
             version=0,
             name=name,
             value=value,
             port=None,
             port_specified=False,
-            domain=domain,
+            domain=host,
             domain_specified=True,
-            domain_initial_dot=domain.startswith('.'),
+            domain_initial_dot=host.startswith('.'),
             path="/",
             path_specified=True,
             secure=True,
@@ -2230,6 +2238,11 @@ def set_water_intake(client, target_date: date, cups: float) -> None:
             timeout=30,
         )
         response.raise_for_status()
+        # A write MyFitnessPal turns away is sent on to its login page, which answers 200.
+        try:
+            response.json()["item"]["milliliters"]
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError("HTTP answer held no water total: the write was not taken")
 
         logger.info(f"Successfully set water intake to {cups} cups for {target_date}")
 
