@@ -92,14 +92,6 @@ class TestQuickAddToDiary:
         assert "protein" not in rec["spec"]
         assert "fat" not in rec["spec"]
 
-    def test_no_food_id_raises_before_logging(self, monkeypatch):
-        rec = _patch(monkeypatch, food_id=None)
-        with pytest.raises(RuntimeError, match="returned no id"):
-            server.quick_add_to_diary(
-                object(), calories=100, meal="snacks", target_date=date(2026, 1, 1)
-            )
-        assert rec["add"] is None and rec["deleted"] == []
-
     def test_log_failure_cleans_up_orphan_food(self, monkeypatch):
         rec = _patch(monkeypatch, add_exc=RuntimeError("meal not found"))
         with pytest.raises(RuntimeError, match="meal not found"):

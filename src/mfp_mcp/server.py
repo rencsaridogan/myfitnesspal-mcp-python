@@ -30,6 +30,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.cookiejar import CookieJar, Cookie
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
+from urllib.parse import urlsplit
 from enum import Enum
 from collections import OrderedDict
 import re
@@ -1696,7 +1697,7 @@ def create_custom_food(client, spec: Dict[str, Any]) -> Dict[str, Any]:
         spec: validated CreateCustomFoodInput as a dict
 
     Returns:
-        {"id": str|None, "status": int, "description": str}
+        {"id": str, "status": int, "description": str}
     """
     csrf = _get_csrf_token(client)
 
@@ -1751,8 +1752,11 @@ def create_custom_food(client, spec: Dict[str, Any]) -> Dict[str, Any]:
             new_id = (body.get("item") or body).get("id")
     except Exception:
         pass
-    if new_id is None:
-        logger.warning("Food created but MyFitnessPal returned no id")
+    if not new_id:
+        raise RuntimeError(
+            f"MyFitnessPal answered HTTP {r.status_code} without a food id: the food may "
+            "not have been created. Check mfp_list_own_foods before trying again."
+        )
 
     logger.info(f"Created custom food {new_id}: {spec['description']}")
     return {"id": new_id, "status": r.status_code, "description": spec["description"]}
@@ -2040,15 +2044,10 @@ def quick_add_to_diary(
     if fat is not None:
         spec["fat"] = fat
 
-    created = create_custom_food(client, spec)
-    food_id = created.get("id")
-    if not food_id:
-        # Rare: MFP returned success but no parseable id. The food may exist
-        # server-side, but with no id there is nothing to DELETE and no safe way
-        # to find it (matching by description could remove a real food of the
-        # same name), so we surface the error rather than guess. create_custom_food
-        # returns an id on every observed success, so this should not happen.
-        raise RuntimeError("Quick Add food was created but MyFitnessPal returned no id")
+    # Without an id there is nothing to DELETE and no safe way to find the food
+    # (matching by description could remove a real food of the same name):
+    # create_custom_food raises then, and nothing is logged.
+    food_id = create_custom_food(client, spec)["id"]
 
     try:
         entry_id, resolved_meal = add_food_to_diary(
@@ -2162,7 +2161,9 @@ def remove_food_entry(client, entry_id: str) -> None:
         },
         allow_redirects=False,
     )
-    # Success = 302 redirect to diary, or 200 with empty body
+    # Success = 302 redirect to diary, or 200 with empty body. Turned away it is
+    # a 302 as well, to the login page.
+    _raise_if_login_page(response, f"removing diary entry {entry_id}")
     if response.status_code in (200, 204, 302, 303):
         logger.info(f"Removed diary entry {entry_id}")
         return
@@ -2393,7 +2394,7 @@ def _energy_as_kcal(value: Optional[float], unit: Optional[str]) -> Optional[flo
     return value
 
 
-def _raise_if_login_page(response) -> None:
+def _raise_if_login_page(response, what: str = "the food search") -> None:
     """Raise a clear auth error when MyFitnessPal answered with its login page.
 
     An expired or missing session is redirected (302) to /account/login, which
@@ -2402,12 +2403,26 @@ def _raise_if_login_page(response) -> None:
     page ships the site's translation bundle, which contains that very string.
     The final URL does (observed live, 2026-11-15). Without this, a dead
     session reads as "0 results" rather than as an auth failure.
+
+    A write of the older pages is turned away the same way, and then reads as
+    done. Where the redirect is not followed, the page is named in Location
+    instead (observed live, 2027-01-01). The measurement pages can be sent to
+    /account/logout, with a session that is otherwise fine (same day).
     """
-    if "/account/login" in str(getattr(response, "url", "") or ""):
+    headers = getattr(response, "headers", None) or {}
+    seen = " ".join(
+        urlsplit(str(url or "")).path
+        for url in (getattr(response, "url", ""), headers.get("Location"))
+    )
+    if "/account/login" in seen:
         raise RuntimeError(
-            "MyFitnessPal redirected the food search to its login page: the "
+            f"MyFitnessPal redirected {what} to its login page: the "
             "session has expired or is not authenticated. Run "
             "refresh_browser_cookies and try again."
+        )
+    if "/account/logout" in seen:
+        raise RuntimeError(
+            f"MyFitnessPal redirected {what} to its logout page: it did not take the request."
         )
 
 
@@ -2715,6 +2730,30 @@ async def mfp_get_measurements(params: GetMeasurementsInput) -> str:
         return f"Error getting measurements: {str(e)}"
 
 
+def set_measurement(client, measurement: str, value: float) -> None:
+    """Log a measurement through python-myfitnesspal, and refuse one that was turned away.
+
+    The library follows redirects and checks only that the last answer is not an
+    error, so a write sent on to the login page counts as done. Every answer on
+    the way is looked at here.
+    """
+    seen: List[Any] = []
+
+    def note(response, *args, **kwargs) -> None:
+        seen.append(response)
+
+    hooks = client.session.hooks["response"]
+    hooks.append(note)
+    try:
+        client.set_measurements(measurement, value)
+    finally:
+        hooks.remove(note)
+        for response in seen:
+            _raise_if_login_page(response, f"logging {measurement}")
+            if response.request.method == "POST":
+                break  # where a write that was answered is sent next says nothing about it
+
+
 @mcp.tool(
     name="mfp_set_measurement",
     annotations={
@@ -2741,7 +2780,7 @@ async def mfp_set_measurement(params: SetMeasurementInput) -> str:
     """
     try:
         client = get_mfp_client()
-        client.set_measurements(params.measurement, params.value)
+        set_measurement(client, params.measurement, params.value)
 
         return json.dumps(
             {
